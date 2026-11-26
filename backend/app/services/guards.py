@@ -77,6 +77,28 @@ def token_match(hay: str, needle: str) -> bool:
     return bool(toks) and all(t in hay_l for t in toks)
 
 
+def resolve_hospital_id(db, *, hospital_name: str = "") -> int:
+    """Name -> hospital id (approved or any status; token match).
+
+    Lets the chat planner scope asame-name doctors to the right hospital
+    (e.g. two "Dr. James Lee" rows at different hospitals) instead of
+    first-candidate-wins. Returns 0 when ambiguous or unknown — callers
+    must fall back to asking, never guess.
+    """
+    needle = str(hospital_name or "").strip()
+    if not needle or db is None:
+        return 0
+    try:
+        from app.models import Hospital as _H
+        hits = [r for r in db.query(_H).limit(200).all()
+                if token_match(r.name or "", needle)]
+        if len(hits) == 1:
+            return int(hits[0].id)
+    except Exception:
+        pass
+    return 0
+
+
 def resolve_doctor_id(db, *, doctor_name: str = "", hospital_id: int = 0,
                       limit: int = 200) -> int:
     needle = str(doctor_name or "").strip()
@@ -133,7 +155,7 @@ def serialize_appointment(db, a):
     from app import models
     d = db.query(models.Doctor).filter(models.Doctor.id == a.doctor_id).first()
     h = db.query(models.Hospital).filter(models.Hospital.id == a.hospital_id).first()
-    return {"id": a.id, "status": a.status, "starts_at": a.starts_at.isoformat(),
+    return {"id": a.id, "appointment_id": a.id, "status": a.status, "starts_at": a.starts_at.isoformat(),
             "ends_at": a.ends_at.isoformat(), "mode": a.mode,
             "doctor_id": a.doctor_id, "doctor_name": d.name if d else "",
             "hospital_id": a.hospital_id, "hospital_name": h.name if h else "",

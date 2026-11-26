@@ -242,16 +242,80 @@ def resolve_args(tool: str, raw_args: dict | None, state: dict,
                 break
         if args.get(k) not in (None, ""):
             continue
+        if k in ("hospital_id", "doctor_id"):
+            # Hospital-scoped disambiguation BEFORE first-candidate-wins
+            # fallback: two same-name doctors at different hospitals (e.g.
+            # "Dr. James Lee" at CityCare id 2 AND Riverside id 6) must
+            # resolve via the named hospital, never by candidate order.
+            # resolve_* return 0 when unknown/ambiguous — then fall through
+            # to asking, never guess.
+            try:
+                _db = (state.get("_runtime", {}) or {}).get("db")
+                if _db is not None:
+                    if k == "hospital_id" and tx.get("hospital_name"):
+                        from app.services.guards import resolve_hospital_id as _rh
+                        _hid = _rh(_db, hospital_name=str(tx.get("hospital_name") or ""))
+                        if _hid:
+                            args[k] = _hid
+                    elif k == "doctor_id" and tx.get("doctor_name"):
+                        from app.services.guards import resolve_doctor_id as _rd
+                        from app.services.guards import resolve_hospital_id as _rh2
+                        _hid = tx.get("hospital_id") or args.get("hospital_id")
+                        if not _hid and tx.get("hospital_name"):
+                            _hid = _rh2(_db, hospital_name=str(tx.get("hospital_name") or ""))
+                        _did = _rd(_db, doctor_name=str(tx.get("doctor_name") or ""),
+                                   hospital_id=int(_hid or 0))
+                        if _did:
+                            args[k] = _did
+            except Exception:
+                pass
+        if args.get(k) not in (None, ""):
+            continue
         if k.endswith("_id"):
             for c in candidates:
                 if k in c.get("ids", {}):
                     args[k] = c["ids"][k]
                     break
 
-    # 3) runtime identity (never spoofable by the LLM)
+    # 3) runtime identity (never spoofable by the LLM).
+    # patient_id always comes from JWT identity, never from LLM text.
+    # Any LLM-supplied patient_id (e.g. a typed name like "koushik") is
+    # ignored for patient role — the server resolves it from the login.
     rt = state.get("_runtime", {}) or {}
     user = rt.get("user")
-    if user is not None and getattr(user, "patient_id", None):
+    db = rt.get("db")
+    if user is not None and getattr(user, "role", "") == "patient":
+        pid = getattr(user, "patient_id", None)
+        if not pid and db is not None:
+            try:
+                from app import models as _m
+                prow = None
+                try:
+                    uid = getattr(user, "id", None)
+                    if uid:
+                        prow = db.query(_m.Patient).filter(_m.Patient.user_id == int(uid)).first()
+                except Exception:
+                    prow = None
+                if prow is None:
+                    try:
+                        em = (getattr(user, "email", "") or "").strip().lower()
+                        if em:
+                            prow = db.query(_m.Patient).filter(_m.Patient.email == getattr(user, "email", "")).first()
+                    except Exception:
+                        prow = None
+                if prow is not None:
+                    pid = prow.id
+                    try:
+                        user.patient_id = pid
+                    except Exception:
+                        pass
+            except Exception:
+                pid = getattr(user, "patient_id", None)
+        if pid:
+            args["patient_id"] = pid
+        else:
+            return args, "Patient identity missing — please log out and log in again."
+    elif user is not None and getattr(user, "patient_id", None):
         args.setdefault("patient_id", user.patient_id)
     if not args.get("conversation_id") and state.get("conversation_id"):
         if "conversation_id" in required:
@@ -479,6 +543,12 @@ def actions_for_item(item: dict, exclude_tool: str = "") -> list[dict]:
     """Which registered tools can consume this item's fields? Generic."""
     from app.ai_assistant.mcp import registry as reg
 
+    # Appointment-scoped tools act on a concrete appointment row (see
+    # registry.APPOINTMENT_SCOPED_TOOLS). The id-alias below must NOT let a
+    # doctor/hospital `id` satisfy `appointment_id` — that rendered bogus
+    # "Cancel appointment #<doctor_id>" buttons on doctor cards.
+    _APPT_SCOPED = reg.APPOINTMENT_SCOPED_TOOLS
+
     if not isinstance(item, dict):
         return []
     have = {k for k, v in item.items() if v not in (None, "", 0, [])}
@@ -489,6 +559,8 @@ def actions_for_item(item: dict, exclude_tool: str = "") -> list[dict]:
     for t in reg.CAPABILITIES:
         name = t["name"]
         if name == exclude_tool:
+            continue
+        if name in _APPT_SCOPED and "appointment_id" not in have:
             continue
         req = set(reg.get_schema(name).get("required", []))
         if not req:
@@ -633,7 +705,9 @@ async def build_ui_llm(tool: str, data: dict, *, language: str = "",
             .replace("__DATA__", _j.dumps(prompt_data)[:3000])
         res = await llm_mod.generate(
             [{"role": "user", "content": "Design the card UI. JSON only."}],
-            system=system)
+            system=system,
+            max_tokens=1200,
+            tier="speed")
         text = (res.content or "").strip()
         if text.startswith("```"):
             text = text.strip("`")

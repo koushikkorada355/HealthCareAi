@@ -151,7 +151,7 @@ async def test_router_unavailable_path(monkeypatch):
     from app.ai_assistant.nodes import tool_router as tr
     from app.ai_assistant.services import llm as llm_mod
 
-    async def _fake(messages, system=""):
+    async def _fake(messages, system="", max_tokens=None):
         class R:
             content = _j.dumps({"plan": [], "unavailable": "billing statements",
                                 "alternatives": ["list_my_appointments"]})
@@ -200,11 +200,26 @@ def test_card_actions_global():
         "Dr. Sara Khan")
     assert slots["card"] == "slots"
     assert "Dr. Sara Khan" in slots["items"][0]["actions"][0]["text"]
-    appts = _card("list_my_appointments", {"appointments": [{"id": 11}]})
+    appts = _card("list_my_appointments", {"appointments": [{"id": 11, "appointment_id": 11}]})
     labels = [a["label"] for a in appts["items"][0]["actions"]]
     assert labels[0] == "Details"
     assert "Cancel" in labels  # cancel needs approval but is still suggested
     assert _card("get_reviews", {"reviews": [{"rating": 5}]})["items"]
+
+
+def test_doctor_cards_never_offer_appointment_actions():
+    """A doctor `id` must not satisfy `appointment_id`: no Cancel/Reschedule/
+    appointment-Details/Review buttons on doctor rows (wrong object)."""
+    from app.ai_assistant.nodes.response import _card
+
+    docs = _card("search_doctors", {"doctors": [
+        {"id": 3, "doctor_name": "Dr. Sara Khan", "hospital_name": "CityCare"}]})
+    labels = [a["label"] for a in docs["items"][0]["actions"]]
+    assert "Cancel" not in labels and "Reschedule" not in labels
+    assert "Review" not in labels
+    assert not any(str(a.get("text", "")).startswith("Details of appointment")
+                   for a in docs["items"][0]["actions"])
+    assert "Check availability" in labels
 
 
 def test_input_options_global():

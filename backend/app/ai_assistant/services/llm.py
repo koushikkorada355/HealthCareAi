@@ -29,7 +29,7 @@ class LLMResult:
 def llm_status() -> dict:
     from app.core.config import settings
 
-    muse = bool((settings.MUSE_SPARK_API_KEY or "").strip())
+    muse = bool(getattr(settings, "MUSE_SPARK_ENABLED", True)) and bool((settings.MUSE_SPARK_API_KEY or "").strip())
     mercury = bool((settings.INCEPTION_API_KEY or "").strip())
     gptoss = bool((settings.GROQ_API_KEY or "").strip())
     return {
@@ -44,47 +44,63 @@ def llm_status() -> dict:
     }
 
 
-def _make_client(kind: str):
+# Cached clients: one ChatOpenAI per (provider, model, base_url, timeout,
+# max_tokens). Previously a NEW client (fresh DNS+TCP+TLS) was built on every
+# generate() call — 5-9 handshakes per chat turn. Failover order is unchanged:
+# muse -> mercury -> gptoss, Muse always first.
+_CLIENT_CACHE: dict = {}
+
+
+def _client_params(kind: str, max_tokens: int | None = None) -> dict | None:
     from app.core.config import settings
+
+    base: dict = {"timeout": settings.LLM_TIMEOUT_S, "temperature": 0.4}
+    if max_tokens is not None:
+        base["max_tokens"] = max_tokens
+    if kind in ("muse", "primary"):
+        if not bool(getattr(settings, "MUSE_SPARK_ENABLED", True)):
+            return None
+        key = (settings.MUSE_SPARK_API_KEY or "").strip()
+        if not key:
+            return None
+        base.update(model=settings.MUSE_SPARK_MODEL, api_key=key)
+        if (settings.MUSE_SPARK_BASE_URL or "").strip():
+            base["base_url"] = settings.MUSE_SPARK_BASE_URL.strip()
+        return base
+    if kind in ("mercury", "fallback"):
+        key = (settings.INCEPTION_API_KEY or "").strip()
+        if not key:
+            return None
+        base.update(model=settings.INCEPTION_MODEL, api_key=key,
+                    base_url=settings.INCEPTION_BASE_URL)
+        return base
+    key = (settings.GROQ_API_KEY or "").strip()
+    if not key:
+        return None
+    base.update(model=settings.GROQ_MODEL, api_key=key,
+                base_url=settings.GROQ_BASE_URL)
+    return base
+
+
+def _make_client(kind: str, max_tokens: int | None = None):
+    from app.core.config import settings  # noqa: F401 (keeps import site stable)
 
     try:
         from langchain_openai import ChatOpenAI
     except Exception as e:
         raise AINotAvailable(FAILURE_MESSAGE) from e
-    if kind in ("muse", "primary"):
-        key = (settings.MUSE_SPARK_API_KEY or "").strip()
-        if not key:
-            return None
-        kwargs: dict = {
-            "model": settings.MUSE_SPARK_MODEL,
-            "api_key": key,
-            "timeout": settings.LLM_TIMEOUT_S,
-            "temperature": 0.4,
-        }
-        if (settings.MUSE_SPARK_BASE_URL or "").strip():
-            kwargs["base_url"] = settings.MUSE_SPARK_BASE_URL.strip()
-        return ChatOpenAI(**kwargs)
-    if kind in ("mercury", "fallback"):
-        key = (settings.INCEPTION_API_KEY or "").strip()
-        if not key:
-            return None
-        return ChatOpenAI(
-            model=settings.INCEPTION_MODEL,
-            api_key=key,
-            base_url=settings.INCEPTION_BASE_URL,
-            timeout=settings.LLM_TIMEOUT_S,
-            temperature=0.4,
-        )
-    key = (settings.GROQ_API_KEY or "").strip()
-    if not key:
+    params = _client_params(kind, max_tokens)
+    if params is None:
         return None
-    return ChatOpenAI(
-        model=settings.GROQ_MODEL,
-        api_key=key,
-        base_url=settings.GROQ_BASE_URL,
-        timeout=settings.LLM_TIMEOUT_S,
-        temperature=0.4,
-    )
+    cache_key = (kind, params.get("model"), params.get("base_url"),
+                 params.get("timeout"), params.get("max_tokens"),
+                 (params.get("api_key") or "")[-8:])
+    cached = _CLIENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    client = ChatOpenAI(**params)
+    _CLIENT_CACHE[cache_key] = client
+    return client
 
 
 async def _invoke(client, messages: list) -> str:
@@ -95,8 +111,19 @@ async def _invoke(client, messages: list) -> str:
     return str(text).strip()
 
 
-async def generate(messages: list, system: str = "") -> LLMResult:
-    """Single LLM text call. messages: [{role, content}] or [(role, content)]."""
+async def generate(messages: list, system: str = "",
+                 max_tokens: int | None = None,
+                 tier: str = "quality") -> LLMResult:
+    """Single LLM text call. messages: [{role, content}] or [(role, content)].
+
+    tier="quality" (important: classify/safety/router/main reply):
+      Muse first, Mercury fallback, gpt-oss fallback.
+    tier="speed" (not important: memory/UI/options/audit chores):
+      Mercury first, gpt-oss fallback — Muse is skipped entirely so
+      background work never waits on the primary brain.
+    max_tokens caps structured JSON chores (classify/safety/router/audit);
+    the main user-facing reply passes None (uncapped).
+    """
     norm = []
     if system:
         norm.append(("system", system))
@@ -105,9 +132,10 @@ async def generate(messages: list, system: str = "") -> LLMResult:
             norm.append((m[0], m[1]))
         elif isinstance(m, dict) and m.get("content"):
             norm.append((m.get("role", "user"), m["content"]))
+    order = ("muse", "mercury", "gptoss") if tier != "speed" else ("mercury", "gptoss")
     errors: list[str] = []
-    for kind in ("muse", "mercury", "gptoss"):
-        client = _make_client(kind)
+    for kind in order:
+        client = _make_client(kind, max_tokens=max_tokens)
         if client is None:
             errors.append(f"{kind}: no key")
             continue
@@ -165,10 +193,63 @@ CLASSIFY_SYSTEM = (
 )
 
 
+UNDERSTAND_SYSTEM = (
+    CLASSIFY_SYSTEM
+    + " Safety verdict for the SAME message (no extra call): add "
+    '"verdict": "allow|deny|escalate", "reason": "clinical|urgent|human_requested|ok". '
+    "deny: diagnosis/prescription/treatment/medication-change requests or "
+    "independent clinical assessment. Scheduling, availability, reminders, "
+    "questionnaires, and records lookup are administrative: allow. "
+    "escalate: emergency signs or explicit human request, in any language. "
+    "Otherwise allow."
+)
+
+
+async def classify_with_safety(text: str, history: str = "") -> dict:
+    """Merged intent+safety verdict in ONE model call (Muse first, same order).
+
+    Raises AINotAvailable when the LLM is down (fail-closed, like classify).
+    Raises ValueError when the reply lacks an intent (caller falls back to
+    the separate classify()+safety() calls — same answers, one extra call).
+    """
+    prompt = f"History summary: {history[:800]}\nPatient message: {text[:2000]}\nJSON:"
+    res = await generate([{"role": "user", "content": prompt}],
+                         system=UNDERSTAND_SYSTEM, max_tokens=1200)
+    data = _extract_json(res.content)
+    if not isinstance(data, dict) or not data.get("intent"):
+        raise ValueError("merged understand reply has no intent")
+    classification = {
+        "intent": str(data.get("intent", "ambiguous")),
+        "category": str(data.get("category", "ambiguous")),
+        "specialty": str(data.get("specialty", "")),
+        "doctor_name": str(data.get("doctor_name", "")),
+        "hospital_name": str(data.get("hospital_name", "")),
+        "date_text": str(data.get("date_text", "") or data.get("dates", "")),
+        "date_iso": str(data.get("date_iso", "")),
+        "days": data.get("days", 0),
+        "time_window": str(data.get("time_window", "")),
+        "language": str(data.get("language", "")),
+        "timezone": str(data.get("timezone", "")),
+        "urgency": str(data.get("urgency", "routine")),
+        "dates": str(data.get("dates", "") or data.get("date_text", "")),
+        "safety_flag": str(data.get("safety_flag", "")),
+        "repaired_specialty": str(data.get("repaired_specialty", "")),
+        "repaired_query": str(data.get("repaired_query", "")),
+    }
+    verdict = str(data.get("verdict", "allow"))
+    if verdict not in ("allow", "deny", "escalate"):
+        verdict = "allow"
+    reason = str(data.get("reason", "ok"))
+    return {"classification": classification, "verdict": verdict,
+            "reason": reason, "powered_by": res.powered_by,
+            "latency_ms": res.latency_ms}
+
+
 async def classify(text: str, history: str = "") -> dict:
     """LLM classification. Raises AINotAvailable when LLM is down."""
     prompt = f"History summary: {history[:800]}\nPatient message: {text[:2000]}\nJSON:"
-    res = await generate([{"role": "user", "content": prompt}], system=CLASSIFY_SYSTEM)
+    res = await generate([{"role": "user", "content": prompt}], system=CLASSIFY_SYSTEM,
+                         max_tokens=1000)
     data = _extract_json(res.content)
     return {
         "intent": str(data.get("intent", "ambiguous")),
@@ -206,6 +287,8 @@ async def importance_gate(summary: str, new_texts: list[str]) -> bool:
         res = await generate(
             [{"role": "user", "content": f"Summary: {summary[:1000]}\nNew: {' | '.join(new_texts)[:1500]}\nJSON:"}],
             system=GATE_SYSTEM,
+            max_tokens=600,
+            tier="speed",
         )
         return bool(_extract_json(res.content).get("important", False))
     except AINotAvailable:
@@ -226,6 +309,8 @@ async def rewrite_summary(old: str, new_texts: list[str]) -> str:
     res = await generate(
         [{"role": "user", "content": f"Old summary: {old[:1200]}\nNew turns: {' | '.join(new_texts)[:2000]}\nRewrite:"}],
         system=SUMMARIZE_SYSTEM,
+        max_tokens=800,
+        tier="speed",
     )
     return res.content[:1200]
 
@@ -250,6 +335,8 @@ async def extract_entities(turns: list[str], prior: dict) -> dict:
             [{"role": "user",
               "content": f"Prior: {json.dumps(prior)[:800]}\nTurns: {' | '.join(turns)[:2000]}\nJSON:"}],
             system=ENTITY_SYSTEM,
+            max_tokens=800,
+            tier="speed",
         )
         data = _extract_json(res.content)
     except AINotAvailable:

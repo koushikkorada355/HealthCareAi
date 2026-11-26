@@ -36,9 +36,23 @@ async def chat(b: ChatIn, db: Session = Depends(get_db), u=Depends(get_current_u
     except AINotAvailable as e:
         import logging as _logging
         _logging.getLogger("careaccess").warning("ai unavailable corr=%s err=%s", corr, str(e)[:500])
-        raise HTTPException(503, f"AI unavailable — configure MUSE_SPARK_API_KEY ({corr})")
+        detail = str(e)
+        if "no key" in detail.lower():
+            raise HTTPException(503, f"AI not configured — add a model key in .env and restart backend ({corr})")
+        raise HTTPException(503, f"AI temporarily unavailable — please retry ({corr})")
     except (ValueError, PermissionError) as e:
+        import logging as _logging
+        _logging.getLogger("careaccess").warning(
+            "ai chat rejected corr=%s err=%s", corr, str(e)[:500])
         raise HTTPException(400 if isinstance(e, ValueError) else 403, str(e)[:500])
+    except Exception:
+        import logging as _logging
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _logging.getLogger("careaccess").exception("ai chat failed corr=%s", corr)
+        raise HTTPException(500, f"Chat failed — retry ({corr})")
 
 
 @router.get("/ai/conversations")

@@ -196,6 +196,7 @@ async def _llm_options(state: dict, card: dict) -> list[dict]:
     """
     from app.ai_assistant.services import llm as llm_mod
 
+    _runtime_only = {"patient_id", "conversation_id", "user_id", "idempotency_key"}
     safety = state.get("safety") or {}
     if safety.get("verdict") == "escalate":
         if (state.get("transfer") or {}).get("escalated"):
@@ -206,7 +207,8 @@ async def _llm_options(state: dict, card: dict) -> list[dict]:
             {"label": "Yes", "text": "Yes"},
             {"label": "Not now", "text": "Not now"},
         ]
-    fields = state.get("pending_clarification_fields") or []
+    fields = [f for f in (state.get("pending_clarification_fields") or [])
+              if str(f).strip().lower() not in _runtime_only]
     if not fields:
         return []
     # Data-driven candidates from verified outputs (global, any language).
@@ -235,12 +237,19 @@ async def _llm_options(state: dict, card: dict) -> list[dict]:
               "Reply JSON only: {\"options\": [{\"label\": \"\", \"text\": \"\"}]}. "
               "Max 4 options, each text must be sendable as the next user message "
               "in the user's language. Use candidate names verbatim."}],
-            system="You generate tappable reply options. JSON only.")
+            system="You generate tappable reply options. JSON only.",
+            max_tokens=800,
+            tier="speed")
         try:
             data = json.loads(res.content)
         except Exception:
-            s, e = res.content.find("{"), res.content.rfind("}")
-            data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            try:
+                s, e = res.content.find("{"), res.content.rfind("}")
+                data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
         opts = data.get("options", [])
         if isinstance(opts, list):
             out = [{"label": str(o.get("label", ""))[:60],
@@ -350,7 +359,8 @@ def _options(state: dict) -> list[dict]:
             {"label": "Yes, log it", "text": "Yes, log this for the care team"},
             {"label": "Not now", "text": "No thanks"},
         ]
-    fields = state.get("pending_clarification_fields") or []
+    fields = [f for f in (state.get("pending_clarification_fields") or [])
+              if str(f).strip().lower() not in {"patient_id", "conversation_id", "user_id", "idempotency_key"}]
     if not fields:
         return []
     opts: list[dict] = []
@@ -415,12 +425,19 @@ async def _needs_rewrite(reply: str, tool_ok: bool, booking_proven: bool,
                 "without proof, or (b) a live human agent/handoff/callback/phone/portal action, "
                 "or (c) background work ('securing/ reviewing records') not in tool data? "
                 'Reply JSON only: {"rewrite": true|false}.')}],
-            system="You audit assistant replies. JSON only.")
+            system="You audit assistant replies. JSON only.",
+            max_tokens=600,
+            tier="speed")
         try:
             data = json.loads(res.content)
         except Exception:
-            s, e = res.content.find("{"), res.content.rfind("}")
-            data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            try:
+                s, e = res.content.find("{"), res.content.rfind("}")
+                data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
         return bool(data.get("rewrite", False))
     except Exception:
         # Fail closed to the structural shim (never let auditor failure
@@ -438,6 +455,23 @@ async def run(state: dict) -> dict:
     from app.models import AIMessage
 
     safety = state.get("safety") or {}
+    # Identity missing is a login/profile problem, never a user question.
+    # Reply deterministically — do not ask for patient_id or database IDs.
+    _miss = state.get("missing_tool") or {}
+    _miss_reason = str((_miss.get("reason") or ""))
+    if "Patient identity missing" in _miss_reason:
+        reply = "Booking with your logged-in account — please log out and log in again, then retry."
+        try:
+            db.add(AIMessage(conversation_id=state.get("conversation_id"), role="assistant",
+                             content=reply[:4000], latency_ms=0))
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        return {"reply": reply, "powered_by": "server",
+                "data": {}, "trace": [*state.get("trace", []), "response:identity-missing"]}
     tool = state.get("selected_tool", "")
     result = state.get("tool_result") or {}
     data = result.get("data", {}) if isinstance(result.get("data"), dict) else {}
@@ -501,20 +535,20 @@ async def run(state: dict) -> dict:
         "tool_outcome": _outcome,
         "tool_code": _tres.get("code", ""),
         "tool_error": str(_tres.get("error", ""))[:500],
-        "tool_data": json.dumps(data)[:3000],
-        "prior_step_data": json.dumps(state.get("step_outputs") or [])[:3000],
+        "tool_data": json.dumps(data)[:1500],
+        "prior_step_data": json.dumps(state.get("step_outputs") or [])[:1500],
         "missing_tool": state.get("missing_tool", {}),
         "transfer": state.get("transfer", {}),
-        "summary": state.get("conversation_summary", ""),
+        "summary": (state.get("conversation_summary", "") or "")[:600],
         "card_will_render": bool(ui or card),
         "card_kind": (ui or {}).get("kind", "") or (card or {}).get("card", ""),
     }
     messages = [{"role": "system", "content": ADMIN_SYSTEM}]
     if state.get("conversation_summary"):
         messages.append({"role": "system",
-                         "content": f"Conversation summary: {state['conversation_summary'][:1000]}"})
-    for m in (state.get("messages", []) or [])[-5:]:
-        messages.append({"role": m.get("role", "user"), "content": m.get("content", "")[:1500]})
+                         "content": f"Conversation summary: {state['conversation_summary'][:600]}"})
+    for m in (state.get("messages", []) or [])[-3:]:
+        messages.append({"role": m.get("role", "user"), "content": m.get("content", "")[:1000]})
     t0 = time.time()
     try:
         res = await llm_mod.generate(
@@ -542,7 +576,17 @@ async def run(state: dict) -> dict:
     if _outcome2 != "success":
         booking_proven = False
     has_data = bool(data) and tool_ok
-    if await _needs_rewrite(reply, tool_ok, booking_proven, has_data):
+    # Audit gate: the LLM rewrite-audit costs a full call. Plain turns with
+    # no tool involvement and an allowed safety verdict skip it — the
+    # deterministic sanitize_reply()/violations() net below still runs on
+    # every reply. Any tool/escalation/clarification turn keeps the audit.
+    _safety_verdict = (safety or {}).get("verdict", "allow")
+    _simple_turn = (not tool and not state.get("missing_tool")
+                    and not state.get("pending_clarification_fields")
+                    and not state.get("scope_hint")
+                    and _safety_verdict == "allow")
+    _need_audit = not (_simple_turn and not _claims_success(reply))
+    if _need_audit and await _needs_rewrite(reply, tool_ok, booking_proven, has_data):
         fix = await llm_mod.generate(
             [{"role": "user", "content": (
                 "Rewrite this reply in the user's language: open with the answer, "

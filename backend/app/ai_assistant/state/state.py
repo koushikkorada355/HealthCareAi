@@ -46,3 +46,4 @@ class AssistantState(TypedDict, total=False):
     data: dict[str, Any]
     powered_by: str
     _runtime: dict[str, Any]
+    _safety_prefetched: bool

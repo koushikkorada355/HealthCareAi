@@ -15,6 +15,7 @@ async def run(state: dict) -> dict:
     from app.ai_assistant import orchestration as orch
     from app.ai_assistant.prompts.system import ROUTER_SYSTEM
     from app.ai_assistant.services import llm as llm_mod
+    from app.ai_assistant.services.llm import AINotAvailable
     from app.ai_assistant.utils.dates import normalize_global
 
     tools = adapter.known_tools()
@@ -56,14 +57,25 @@ async def run(state: dict) -> dict:
     try:
         res = await llm_mod.generate(
             [{"role": "user", "content": prompt}],
-            system=ROUTER_SYSTEM.replace("__CATALOG__", catalog))
+            system=ROUTER_SYSTEM.replace("__CATALOG__", catalog),
+            max_tokens=1500)
         try:
             data = json.loads(res.content)
         except Exception:
-            s, e = res.content.find("{"), res.content.rfind("}")
-            data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
-    except Exception:
+            try:
+                s, e = res.content.find("{"), res.content.rfind("}")
+                data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+    except AINotAvailable:
         raise
+    except Exception:
+        # Unparseable planner reply: graceful unavailable, not a 500.
+        return _fail(state, {}, {"wanted": "unknown",
+                                 "reason": "planner reply was not valid JSON",
+                                 "alternatives": []})
     raw = data.get("plan")
     if not isinstance(raw, list):
         t1, a1 = str(data.get("tool", "none")), data.get("args", {})

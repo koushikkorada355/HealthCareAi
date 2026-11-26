@@ -73,7 +73,7 @@ def compute_slots(db: Session, doctor_id: int, day: datetime, duration: int | No
             while cur + timedelta(minutes=sm) <= end:
                 slot_end = cur + timedelta(minutes=sm)
                 if slot_end > now and is_slot_free(db, doctor_id, cal.id, cur, slot_end, now=now):
-                    out.append({"starts_at": cur.isoformat(), "ends_at": slot_end.isoformat(), "calendar_id": cal.id, "doctor_id": doctor_id})
+                    out.append({"starts_at": cur.isoformat(), "ends_at": slot_end.isoformat(), "calendar_id": cal.id, "doctor_id": doctor_id, "hospital_id": cal.hospital_id})
                 cur = slot_end
     return out
 

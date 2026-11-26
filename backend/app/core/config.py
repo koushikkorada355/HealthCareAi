@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     MUSE_SPARK_API_KEY: str = ""
     MUSE_SPARK_BASE_URL: str = "https://api.meta.ai/v1"
     MUSE_SPARK_MODEL: str = "muse-spark-1.3-contributor"
+    # Temporary kill-switch: set false to run on Mercury + Groq only.
+    # Re-enable later with MUSE_SPARK_ENABLED=true + restart backend.
+    MUSE_SPARK_ENABLED: bool = True
     # Fallback 1 LLM: Inception Labs Mercury (user provides key in .env)
     INCEPTION_API_KEY: str = ""
     INCEPTION_BASE_URL: str = "https://api.inceptionlabs.ai/v1"
@@ -29,7 +32,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
-    LLM_TIMEOUT_S: int = 45
+    LLM_TIMEOUT_S: int = 25
     LLM_MAX_HOPS: int = 5
     AI_SHORT_WINDOW: int = 5
     # Router tuning (env-overridable, no code constants):

@@ -23,6 +23,7 @@ class _FakeClient:
 
 
 def _patch_keys(monkeypatch, muse="k-muse", mercury="k-merc", gptoss="k-gpt"):
+    monkeypatch.setattr(settings, "MUSE_SPARK_ENABLED", True)
     monkeypatch.setattr(settings, "MUSE_SPARK_API_KEY", muse)
     monkeypatch.setattr(settings, "MUSE_SPARK_BASE_URL", "https://api.meta.ai/v1")
     monkeypatch.setattr(settings, "MUSE_SPARK_MODEL", "muse-spark-1.3-contributor")
@@ -34,7 +35,7 @@ async def test_muse_primary_used_first(monkeypatch):
     _patch_keys(monkeypatch)
     calls = []
 
-    def _fake_make(kind):
+    def _fake_make(kind, max_tokens=None):
         calls.append(kind)
         return _FakeClient(text="muse says hi")
 
@@ -48,7 +49,7 @@ async def test_muse_primary_used_first(monkeypatch):
 async def test_mercury_fallback_when_muse_fails(monkeypatch):
     _patch_keys(monkeypatch)
 
-    def _fake_make(kind):
+    def _fake_make(kind, max_tokens=None):
         if kind == "muse":
             return _FakeClient(exc=RuntimeError("muse down"))
         return _FakeClient(text="mercury says hi")
@@ -62,7 +63,7 @@ async def test_mercury_fallback_when_muse_fails(monkeypatch):
 async def test_gptoss_fallback_when_both_fail(monkeypatch):
     _patch_keys(monkeypatch)
 
-    def _fake_make(kind):
+    def _fake_make(kind, max_tokens=None):
         if kind in ("muse", "mercury"):
             return _FakeClient(exc=RuntimeError(f"{kind} down"))
         return _FakeClient(text="gptoss says hi")
@@ -76,7 +77,7 @@ async def test_gptoss_fallback_when_both_fail(monkeypatch):
 async def test_fail_closed_when_all_down(monkeypatch):
     _patch_keys(monkeypatch)
     monkeypatch.setattr(llm_mod, "_make_client",
-                        lambda kind: _FakeClient(exc=RuntimeError("down")))
+                        lambda kind, max_tokens=None: _FakeClient(exc=RuntimeError("down")))
     with pytest.raises(llm_mod.AINotAvailable):
         await llm_mod.generate([{"role": "user", "content": "hi"}])
 
@@ -85,7 +86,7 @@ async def test_skips_tiers_without_keys(monkeypatch):
     _patch_keys(monkeypatch, muse="", mercury="")
     seen = []
 
-    def _fake_make(kind):
+    def _fake_make(kind, max_tokens=None):
         seen.append(kind)
         if kind in ("muse", "mercury"):
             return None

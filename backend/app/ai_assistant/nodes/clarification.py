@@ -47,8 +47,14 @@ async def run(state: dict) -> dict:
     from app.ai_assistant.mcp import registry as reg
     from app.ai_assistant.prompts.system import CLARIFY_SYSTEM
     from app.ai_assistant.services import llm as llm_mod
+    from app.ai_assistant.services.llm import AINotAvailable
 
     intent = state.get("intent", "ambiguous")
+    # Greetings carry no booking fields — skip the LLM call entirely
+    # (route_after_clarification sends greetings to response regardless).
+    if intent == "greeting":
+        trace = [*state.get("trace", []), "clarification:complete"]
+        return {"pending_clarification_fields": [], "trace": trace}
     cls = state.get("classification") or {}
     ctx = state.get("context_refs") or {}
     tx = ctx.get("transactional") or {}
@@ -89,16 +95,28 @@ async def run(state: dict) -> dict:
         f"Tools:\n{catalog}\nJSON:"
     )
     try:
-        res = await llm_mod.generate([{"role": "user", "content": prompt}], system=CLARIFY_SYSTEM)
+        res = await llm_mod.generate([{"role": "user", "content": prompt}], system=CLARIFY_SYSTEM,
+                                       max_tokens=1000, tier="speed")
         try:
             data = json.loads(res.content)
         except Exception:
-            s, e = res.content.find("{"), res.content.rfind("}")
-            data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            try:
+                s, e = res.content.find("{"), res.content.rfind("}")
+                data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
         missing = data.get("missing", []) if isinstance(data.get("missing", []), list) else []
-    except Exception:
+    except AINotAvailable:
         raise
+    except Exception:
+        # Unparseable reply: ask nothing, let router/response handle it.
+        missing = []
     missing = [str(m) for m in missing if str(m).strip()]
+    # Belt-and-braces: runtime identity is never a user question.
+    _runtime_only = {"patient_id", "conversation_id", "user_id", "idempotency_key", "idempotency-key"}
+    missing = [m for m in missing if m.strip().lower() not in _runtime_only]
     trace = [*state.get("trace", []),
              f"clarification:{','.join(missing) if missing else 'complete'}"]
     return {"pending_clarification_fields": missing, "trace": trace, **out_extra}

@@ -18,14 +18,29 @@ async def run(state: dict) -> dict:
         if m.get("role") == "user":
             text = m.get("content", "")
             break
+    # Merged path: classification already fetched the verdict in the same
+    # model call — reuse it, no second call. Otherwise verdict via LLM.
+    if state.get("_safety_prefetched") and isinstance(state.get("safety"), dict):
+        verdict = str(state["safety"].get("verdict", "allow"))
+        reason = str(state["safety"].get("reason_category", "ok"))
+        if verdict not in ("allow", "deny", "escalate"):
+            verdict = "allow"
+        trace = [*state.get("trace", []), f"safety:{verdict}/{reason}"]
+        return {"safety": {"verdict": verdict, "reason_category": reason},
+                "trace": trace}
     verdict, reason = "allow", "ok"
     res = await llm_mod.generate([{"role": "user", "content": text[:2000]}],
-                                 system=SAFETY_SYSTEM)
+                                 system=SAFETY_SYSTEM, max_tokens=800)
     try:
         data = json.loads(res.content)
     except Exception:
-        s, e = res.content.find("{"), res.content.rfind("}")
-        data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+        try:
+            s, e = res.content.find("{"), res.content.rfind("}")
+            data = json.loads(res.content[s:e + 1]) if s >= 0 and e > s else {}
+        except Exception:
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
     verdict = str(data.get("verdict", "allow"))
     reason = str(data.get("reason", "ok"))
     if verdict not in ("allow", "deny", "escalate"):

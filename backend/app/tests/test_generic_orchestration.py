@@ -83,7 +83,7 @@ async def _run_router_with_plan(monkeypatch, plan):
     from app.ai_assistant.nodes import tool_router as tr
     from app.ai_assistant.services import llm as llm_mod
 
-    async def _fake(messages, system=""):
+    async def _fake(messages, system="", max_tokens=None):
         class R:
             content = json.dumps({"plan": plan})
         return R()
@@ -155,3 +155,41 @@ def test_card_renders_new_tool_result(dummy_tools):
 
     card = orch.build_card("echo_ping", {"pings": [{"id": 1, "message": "hi"}]})
     assert card["card"] == "pings" and card["items"][0]["message"] == "hi"
+
+
+def test_resolve_args_disambiguates_same_name_doctors_by_hospital():
+    """Two 'Dr. James Lee' rows (CityCare + Riverside): with
+    hospital_name=Riverside in entities, resolution must pick the Riverside
+    id — never first-candidate-wins. Regression for the failed Nov 5
+    12:30 PM Riverside booking (verified-slot match found nothing because
+    the CityCare id was resolved against Riverside slots)."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app import models
+    from app.ai_assistant import orchestration as orch
+    from app.db.base import Base
+
+    e = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(e)
+    db = sessionmaker(bind=e)()
+    h1 = models.Hospital(name="CityCare General Hospital", slug="cc-x",
+                         status="approved")
+    h2 = models.Hospital(name="Riverside Specialty Clinic", slug="rs-x",
+                         status="approved")
+    db.add(h1)
+    db.add(h2)
+    db.commit()
+    db.add(models.Doctor(hospital_id=h1.id, name="Dr. James Lee",
+                         status="active"))
+    db.add(models.Doctor(hospital_id=h2.id, name="Dr. James Lee",
+                         status="active"))
+    db.commit()
+    riverside_id = db.query(models.Doctor).filter(
+        models.Doctor.hospital_id == h2.id).first().id
+    state = {"messages": [], "_runtime": {"db": db, "user": None},
+             "context_refs": {"transactional": {
+                 "doctor_name": "James Lee",
+                 "hospital_name": "Riverside Specialty Clinic"}}}
+    out, err = orch.resolve_args("check_availability", {}, state, {})
+    assert err == "" and out["doctor_id"] == riverside_id

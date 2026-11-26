@@ -67,6 +67,9 @@ ROUTER_SYSTEM = (
     "is not in the prompt. "
     "Every step's required args must be fillable from request, entities, "
     "candidates, or a previous step's output — else choose (c). "
+    "Never plan or ask for runtime identity args (patient_id, conversation_id, "
+    "user_id, idempotency_key): the server injects them from the login, omit "
+    "them from args. "
     "Names are free-form: copy them verbatim into args, never normalize."
 )
 
@@ -117,6 +120,7 @@ RESPONSE_SYSTEM = (
     "SLOT_PAST/past means the time already passed — say so and ask for a future time; "
     "Slot is not available/blocked/leave/booked/hours means that exact time is unavailable — say why and offer alternatives; "
     "Missing required arguments means ask for the missing hospital/date/time once before offering a tracked request; "
+    "never ask for patient_id, conversation_id, user_id or database IDs — booking always uses the logged-in identity; "
     "otherwise state the fact in one line and offer to log it as a tracked request for the care team. If prior plan steps succeeded "
     "(prior_step_data), present what was found and continue from there — never "
     "claim lack of access to data that prior steps returned."
@@ -151,5 +155,7 @@ CLARIFY_SYSTEM = (
     "schema requires it. Booking needs a doctor-or-specialty AND a time hint; "
     "a slot follow-up with a known doctor needs nothing. Reschedule/cancel need "
     "an appointment reference. question is ONE short clarifying question in the "
-    "user's language (empty when nothing missing). Never invent IDs or slots."
+    "user's language (empty when nothing missing). Never invent IDs or slots. "
+    "Never list patient_id, conversation_id, user_id or idempotency_key as "
+    "missing: those come from the login, never ask the user for them."
 )

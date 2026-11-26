@@ -157,6 +157,17 @@ def get_action_template(tool: str) -> dict | None:
     return TOOL_ACTIONS.get(tool)
 
 
+# Tools that act on a concrete appointment row (cancel/reschedule/details of
+# appointment #N, writing a review for one). Generic UI builders must only
+# offer these for items that actually carry an `appointment_id` key — a bare
+# doctor/hospital `id` must never satisfy the reference (it rendered bogus
+# "Cancel appointment #<doctor_id>" buttons on doctor cards).
+APPOINTMENT_SCOPED_TOOLS = frozenset({
+    "cancel_appointment", "reschedule_appointment",
+    "get_appointment", "get_appointment_details", "submit_review",
+})
+
+
 def get_schema(name: str) -> dict:
     return TOOL_SCHEMAS.get(name, {"required": [], "int_args": []})
 

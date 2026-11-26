@@ -15,7 +15,7 @@ class _Res:
         self.latency_ms = 1
 
 
-async def _fake_generate(messages, system=""):
+async def _fake_generate(messages, system="", max_tokens=None):
     return _Res(json.dumps({
         "intent": "book", "category": "admin", "specialty": "",
         "urgency": "routine", "dates": "this week", "safety_flag": "",
@@ -37,7 +37,7 @@ async def test_classify_parses_repaired_fields(monkeypatch):
 async def test_classify_missing_repair_keys_default_empty(monkeypatch):
     from app.ai_assistant.services import llm as llm_mod
 
-    async def _old(messages, system=""):
+    async def _old(messages, system="", max_tokens=None):
         return _Res(json.dumps({"intent": "greeting", "category": "admin"}))
 
     monkeypatch.setattr(llm_mod, "generate", _old)
