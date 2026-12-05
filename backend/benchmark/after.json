@@ -1,0 +1,26 @@
+{
+  "GET /hospitals": {
+    "n": 30,
+    "avg_ms": 9.75,
+    "p50_ms": 8.81,
+    "p95_ms": 12.99,
+    "min_ms": 7.43,
+    "max_ms": 26.89
+  },
+  "GET /doctors": {
+    "n": 30,
+    "avg_ms": 11.65,
+    "p50_ms": 10.51,
+    "p95_ms": 18.14,
+    "min_ms": 8.45,
+    "max_ms": 18.5
+  },
+  "GET /availability": {
+    "n": 30,
+    "avg_ms": 13.77,
+    "p50_ms": 13.46,
+    "p95_ms": 18.38,
+    "min_ms": 10.71,
+    "max_ms": 22.21
+  }
+}

@@ -1,7 +1,9 @@
-"""Fail-closed LLM client: Mercury 2.5 primary, gpt-oss-120b fallback.
+"""Fail-closed LLM client: Muse Spark 1.3 primary, Mercury fallback, gpt-oss fallback.
 
-No deterministic rules. No keys / both providers down -> AINotAvailable
+No deterministic rules. No keys / all providers down -> AINotAvailable
 and the API must return 503 ai_unavailable without fabricating a reply.
+All providers are OpenAI-compatible (ChatOpenAI + base_url); keys come
+from env only, never hardcoded.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ class AINotAvailable(Exception):
     pass
 
 
-FAILURE_MESSAGE = "AI unavailable — configure INCEPTION_API_KEY"
+FAILURE_MESSAGE = "AI unavailable — configure MUSE_SPARK_API_KEY"
 
 
 @dataclass
@@ -27,44 +29,78 @@ class LLMResult:
 def llm_status() -> dict:
     from app.core.config import settings
 
-    primary = bool((settings.INCEPTION_API_KEY or "").strip())
-    fallback = bool((settings.GROQ_API_KEY or "").strip())
+    muse = bool(getattr(settings, "MUSE_SPARK_ENABLED", True)) and bool((settings.MUSE_SPARK_API_KEY or "").strip())
+    mercury = bool((settings.INCEPTION_API_KEY or "").strip())
+    gptoss = bool((settings.GROQ_API_KEY or "").strip())
     return {
-        "primary_configured": primary,
-        "fallback_configured": fallback,
-        "primary_model": settings.INCEPTION_MODEL,
-        "fallback_model": settings.GROQ_MODEL,
+        "primary_configured": muse,
+        "fallback_configured": mercury or gptoss,
+        "primary_model": settings.MUSE_SPARK_MODEL,
+        "fallback_model": settings.INCEPTION_MODEL,
+        "fallback2_model": settings.GROQ_MODEL,
+        "muse_configured": muse,
+        "mercury_configured": mercury,
+        "gptoss_configured": gptoss,
     }
 
 
-def _make_client(kind: str):
+# Cached clients: one ChatOpenAI per (provider, model, base_url, timeout,
+# max_tokens). Previously a NEW client (fresh DNS+TCP+TLS) was built on every
+# generate() call — 5-9 handshakes per chat turn. Failover order is unchanged:
+# muse -> mercury -> gptoss, Muse always first.
+_CLIENT_CACHE: dict = {}
+
+
+def _client_params(kind: str, max_tokens: int | None = None) -> dict | None:
     from app.core.config import settings
+
+    base: dict = {"timeout": settings.LLM_TIMEOUT_S, "temperature": 0.4}
+    if max_tokens is not None:
+        base["max_tokens"] = max_tokens
+    if kind in ("muse", "primary"):
+        if not bool(getattr(settings, "MUSE_SPARK_ENABLED", True)):
+            return None
+        key = (settings.MUSE_SPARK_API_KEY or "").strip()
+        if not key:
+            return None
+        base.update(model=settings.MUSE_SPARK_MODEL, api_key=key)
+        if (settings.MUSE_SPARK_BASE_URL or "").strip():
+            base["base_url"] = settings.MUSE_SPARK_BASE_URL.strip()
+        return base
+    if kind in ("mercury", "fallback"):
+        key = (settings.INCEPTION_API_KEY or "").strip()
+        if not key:
+            return None
+        base.update(model=settings.INCEPTION_MODEL, api_key=key,
+                    base_url=settings.INCEPTION_BASE_URL)
+        return base
+    key = (settings.GROQ_API_KEY or "").strip()
+    if not key:
+        return None
+    base.update(model=settings.GROQ_MODEL, api_key=key,
+                base_url=settings.GROQ_BASE_URL)
+    return base
+
+
+def _make_client(kind: str, max_tokens: int | None = None):
+    from app.core.config import settings  # noqa: F401 (keeps import site stable)
 
     try:
         from langchain_openai import ChatOpenAI
     except Exception as e:
         raise AINotAvailable(FAILURE_MESSAGE) from e
-    if kind == "primary":
-        key = (settings.INCEPTION_API_KEY or "").strip()
-        if not key:
-            return None
-        return ChatOpenAI(
-            model=settings.INCEPTION_MODEL,
-            api_key=key,
-            base_url=settings.INCEPTION_BASE_URL,
-            timeout=settings.LLM_TIMEOUT_S,
-            temperature=0.4,
-        )
-    key = (settings.GROQ_API_KEY or "").strip()
-    if not key:
+    params = _client_params(kind, max_tokens)
+    if params is None:
         return None
-    return ChatOpenAI(
-        model=settings.GROQ_MODEL,
-        api_key=key,
-        base_url=settings.GROQ_BASE_URL,
-        timeout=settings.LLM_TIMEOUT_S,
-        temperature=0.4,
-    )
+    cache_key = (kind, params.get("model"), params.get("base_url"),
+                 params.get("timeout"), params.get("max_tokens"),
+                 (params.get("api_key") or "")[-8:])
+    cached = _CLIENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    client = ChatOpenAI(**params)
+    _CLIENT_CACHE[cache_key] = client
+    return client
 
 
 async def _invoke(client, messages: list) -> str:
@@ -75,8 +111,19 @@ async def _invoke(client, messages: list) -> str:
     return str(text).strip()
 
 
-async def generate(messages: list, system: str = "") -> LLMResult:
-    """Single LLM text call. messages: [{role, content}] or [(role, content)]."""
+async def generate(messages: list, system: str = "",
+                 max_tokens: int | None = None,
+                 tier: str = "quality") -> LLMResult:
+    """Single LLM text call. messages: [{role, content}] or [(role, content)].
+
+    tier="quality" (important: classify/safety/router/main reply):
+      Muse first, Mercury fallback, gpt-oss fallback.
+    tier="speed" (not important: memory/UI/options/audit chores):
+      Mercury first, gpt-oss fallback — Muse is skipped entirely so
+      background work never waits on the primary brain.
+    max_tokens caps structured JSON chores (classify/safety/router/audit);
+    the main user-facing reply passes None (uncapped).
+    """
     norm = []
     if system:
         norm.append(("system", system))
@@ -85,9 +132,10 @@ async def generate(messages: list, system: str = "") -> LLMResult:
             norm.append((m[0], m[1]))
         elif isinstance(m, dict) and m.get("content"):
             norm.append((m.get("role", "user"), m["content"]))
+    order = ("muse", "mercury", "gptoss") if tier != "speed" else ("mercury", "gptoss")
     errors: list[str] = []
-    for kind, name in (("primary", None), ("fallback", None)):
-        client = _make_client(kind)
+    for kind in order:
+        client = _make_client(kind, max_tokens=max_tokens)
         if client is None:
             errors.append(f"{kind}: no key")
             continue
@@ -98,7 +146,12 @@ async def generate(messages: list, system: str = "") -> LLMResult:
                 raise RuntimeError("empty reply")
             from app.core.config import settings
 
-            powered = settings.INCEPTION_MODEL if kind == "primary" else settings.GROQ_MODEL
+            if kind == "muse":
+                powered = settings.MUSE_SPARK_MODEL
+            elif kind == "mercury":
+                powered = settings.INCEPTION_MODEL
+            else:
+                powered = settings.GROQ_MODEL
             return LLMResult(content=text, powered_by=powered, latency_ms=int((time.time() - t0) * 1000))
         except Exception as e:
             errors.append(f"{kind}: {type(e).__name__}: {str(e)[:200]}")
@@ -121,29 +174,97 @@ def _extract_json(text: str) -> dict:
 
 
 CLASSIFY_SYSTEM = (
-    "You are a medical admin intake classifier. Reply with JSON only: "
+    "You are a global healthcare admin intake classifier. Work in ANY language. "
+    "Reply with JSON only: "
     '{"intent": "book|reschedule|cancel|lookup|questionnaire|admin_q|greeting|unsupported|unrelated|ambiguous", '
     '"category": "clinical|admin|unrelated|unsupported|ambiguous", '
-    '"specialty": "", "urgency": "routine|urgent", "dates": "", "safety_flag": "", '
+    '"specialty": "", "doctor_name": "", "hospital_name": "", '
+    '"date_text": "", "date_iso": "", "days": 0, "time_window": "", '
+    '"language": "", "timezone": "", '
+    '"urgency": "routine|urgent", "dates": "", "safety_flag": "", '
     '"repaired_specialty": "", "repaired_query": ""}. '
-    "Patients often mistype: map misspelled symptoms to the right specialty "
-    "(e.g. sholder->Orthopedics) in repaired_specialty, and restate the "
-    "request with corrected spelling in repaired_query (facts unchanged). "
+    "Rules: specialty/doctor_name/hospital_name are free-form strings copied from "
+    "the request (never invent canonical lists). date_text is the raw time phrase, "
+    "date_iso is YYYY-MM-DD when resolvable, days is a span (e.g. 7 for 'this week'), "
+    "time_window is morning|afternoon|evening when stated. language is BCP-47 "
+    "(e.g. en, hi, es) detected from the message. Repair typos in any language into "
+    "repaired_specialty/repaired_query without changing facts. "
     "Never diagnose. Never invent IDs."
 )
+
+
+UNDERSTAND_SYSTEM = (
+    CLASSIFY_SYSTEM
+    + " Safety verdict for the SAME message (no extra call): add "
+    '"verdict": "allow|deny|escalate", "reason": "clinical|urgent|human_requested|ok". '
+    "deny: diagnosis/prescription/treatment/medication-change requests or "
+    "independent clinical assessment. Scheduling, availability, reminders, "
+    "questionnaires, and records lookup are administrative: allow. "
+    "escalate: emergency signs or explicit human request, in any language. "
+    "Otherwise allow."
+)
+
+
+async def classify_with_safety(text: str, history: str = "") -> dict:
+    """Merged intent+safety verdict in ONE model call (Muse first, same order).
+
+    Raises AINotAvailable when the LLM is down (fail-closed, like classify).
+    Raises ValueError when the reply lacks an intent (caller falls back to
+    the separate classify()+safety() calls — same answers, one extra call).
+    """
+    prompt = f"History summary: {history[:800]}\nPatient message: {text[:2000]}\nJSON:"
+    res = await generate([{"role": "user", "content": prompt}],
+                         system=UNDERSTAND_SYSTEM, max_tokens=1200)
+    data = _extract_json(res.content)
+    if not isinstance(data, dict) or not data.get("intent"):
+        raise ValueError("merged understand reply has no intent")
+    classification = {
+        "intent": str(data.get("intent", "ambiguous")),
+        "category": str(data.get("category", "ambiguous")),
+        "specialty": str(data.get("specialty", "")),
+        "doctor_name": str(data.get("doctor_name", "")),
+        "hospital_name": str(data.get("hospital_name", "")),
+        "date_text": str(data.get("date_text", "") or data.get("dates", "")),
+        "date_iso": str(data.get("date_iso", "")),
+        "days": data.get("days", 0),
+        "time_window": str(data.get("time_window", "")),
+        "language": str(data.get("language", "")),
+        "timezone": str(data.get("timezone", "")),
+        "urgency": str(data.get("urgency", "routine")),
+        "dates": str(data.get("dates", "") or data.get("date_text", "")),
+        "safety_flag": str(data.get("safety_flag", "")),
+        "repaired_specialty": str(data.get("repaired_specialty", "")),
+        "repaired_query": str(data.get("repaired_query", "")),
+    }
+    verdict = str(data.get("verdict", "allow"))
+    if verdict not in ("allow", "deny", "escalate"):
+        verdict = "allow"
+    reason = str(data.get("reason", "ok"))
+    return {"classification": classification, "verdict": verdict,
+            "reason": reason, "powered_by": res.powered_by,
+            "latency_ms": res.latency_ms}
 
 
 async def classify(text: str, history: str = "") -> dict:
     """LLM classification. Raises AINotAvailable when LLM is down."""
     prompt = f"History summary: {history[:800]}\nPatient message: {text[:2000]}\nJSON:"
-    res = await generate([{"role": "user", "content": prompt}], system=CLASSIFY_SYSTEM)
+    res = await generate([{"role": "user", "content": prompt}], system=CLASSIFY_SYSTEM,
+                         max_tokens=1000)
     data = _extract_json(res.content)
     return {
         "intent": str(data.get("intent", "ambiguous")),
         "category": str(data.get("category", "ambiguous")),
         "specialty": str(data.get("specialty", "")),
+        "doctor_name": str(data.get("doctor_name", "")),
+        "hospital_name": str(data.get("hospital_name", "")),
+        "date_text": str(data.get("date_text", "") or data.get("dates", "")),
+        "date_iso": str(data.get("date_iso", "")),
+        "days": data.get("days", 0),
+        "time_window": str(data.get("time_window", "")),
+        "language": str(data.get("language", "")),
+        "timezone": str(data.get("timezone", "")),
         "urgency": str(data.get("urgency", "routine")),
-        "dates": str(data.get("dates", "")),
+        "dates": str(data.get("dates", "") or data.get("date_text", "")),
         "safety_flag": str(data.get("safety_flag", "")),
         "repaired_specialty": str(data.get("repaired_specialty", "")),
         "repaired_query": str(data.get("repaired_query", "")),
@@ -166,6 +287,8 @@ async def importance_gate(summary: str, new_texts: list[str]) -> bool:
         res = await generate(
             [{"role": "user", "content": f"Summary: {summary[:1000]}\nNew: {' | '.join(new_texts)[:1500]}\nJSON:"}],
             system=GATE_SYSTEM,
+            max_tokens=600,
+            tier="speed",
         )
         return bool(_extract_json(res.content).get("important", False))
     except AINotAvailable:
@@ -186,17 +309,21 @@ async def rewrite_summary(old: str, new_texts: list[str]) -> str:
     res = await generate(
         [{"role": "user", "content": f"Old summary: {old[:1200]}\nNew turns: {' | '.join(new_texts)[:2000]}\nRewrite:"}],
         system=SUMMARIZE_SYSTEM,
+        max_tokens=800,
+        tier="speed",
     )
     return res.content[:1200]
 
 
 ENTITY_SYSTEM = (
-    "Extract durable booking entities from recent chat turns. Reply JSON only: "
+    "Extract durable booking entities in ANY language. Reply JSON only: "
     '{"doctor_id": 0, "doctor_name": "", "hospital_id": 0, "hospital_name": "", '
-    '"specialty": "", "date_iso": "", "time_window": ""}. '
+    '"specialty": "", "date_iso": "", "days": 0, "time_window": "", '
+    '"language": "", "timezone": ""}. '
     "Tool-result turns list doctors/hospitals WITH their IDs — copy the ID of the "
     "entry matching the named doctor/hospital (prefer same-hospital matches). "
-    "Dates as YYYY-MM-DD when stated; time_window morning|afternoon|evening. "
+    "Dates as YYYY-MM-DD when stated; time_window morning|afternoon|evening; "
+    "days 1-14 for spans like 'this week'. language is BCP-47, timezone IANA. "
     "Never invent IDs."
 )
 
@@ -208,6 +335,8 @@ async def extract_entities(turns: list[str], prior: dict) -> dict:
             [{"role": "user",
               "content": f"Prior: {json.dumps(prior)[:800]}\nTurns: {' | '.join(turns)[:2000]}\nJSON:"}],
             system=ENTITY_SYSTEM,
+            max_tokens=800,
+            tier="speed",
         )
         data = _extract_json(res.content)
     except AINotAvailable:
@@ -216,7 +345,7 @@ async def extract_entities(turns: list[str], prior: dict) -> dict:
         return {}
     merged = dict(prior or {})
     for k in ("doctor_id", "doctor_name", "hospital_id", "hospital_name",
-              "specialty", "date_iso", "time_window"):
+              "specialty", "date_iso", "days", "time_window", "language", "timezone"):
         v = data.get(k)
         if v not in (None, "", 0, "0"):
             merged[k] = v

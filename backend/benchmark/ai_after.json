@@ -1,0 +1,115 @@
+{
+  "greeting": {
+    "n": 2,
+    "ok": 2,
+    "avg_ms": 30255.4,
+    "p50_ms": 31261.8,
+    "min_ms": 29249.0,
+    "max_ms": 31261.8,
+    "last_trace": [
+      "conversation:80",
+      "context:loaded",
+      "classify:lookup/clinical",
+      "safety:allow/ok",
+      "scope:clinical",
+      "clarification:complete",
+      "router:search_doctors",
+      "result:search_doctors/ok/success",
+      "router:search_doctors",
+      "result:search_doctors/ok/success",
+      "response:mercury-2.5",
+      "ui:llm",
+      "memory:important"
+    ],
+    "last": {
+      "reply_len": 531,
+      "trace": [
+        "conversation:80",
+        "context:loaded",
+        "classify:lookup/clinical",
+        "safety:allow/ok",
+        "scope:clinical",
+        "clarification:complete",
+        "router:search_doctors",
+        "result:search_doctors/ok/success",
+        "router:search_doctors",
+        "result:search_doctors/ok/success",
+        "response:mercury-2.5",
+        "ui:llm",
+        "memory:important"
+      ],
+      "powered_by": "mercury-2.5",
+      "conversation_id": 80
+    }
+  },
+  "discovery": {
+    "n": 2,
+    "ok": 2,
+    "avg_ms": 29061.1,
+    "p50_ms": 29643.5,
+    "min_ms": 28478.7,
+    "max_ms": 29643.5,
+    "last_trace": [
+      "conversation:82",
+      "context:loaded",
+      "classify:book/clinical",
+      "safety:allow/ok",
+      "scope:clinical",
+      "clarification:date_hint",
+      "response:mercury-2.5",
+      "ui:fallback",
+      "memory:important"
+    ],
+    "last": {
+      "reply_len": 168,
+      "trace": [
+        "conversation:82",
+        "context:loaded",
+        "classify:book/clinical",
+        "safety:allow/ok",
+        "scope:clinical",
+        "clarification:date_hint",
+        "response:mercury-2.5",
+        "ui:fallback",
+        "memory:important"
+      ],
+      "powered_by": "mercury-2.5",
+      "conversation_id": 82
+    }
+  },
+  "availability": {
+    "n": 2,
+    "ok": 2,
+    "avg_ms": 24493.7,
+    "p50_ms": 26029.3,
+    "min_ms": 22958.0,
+    "max_ms": 26029.3,
+    "last_trace": [
+      "conversation:84",
+      "context:loaded",
+      "classify:lookup/admin",
+      "safety:allow/ok",
+      "scope:admin",
+      "clarification:doctor_id,date_iso",
+      "response:mercury-2.5",
+      "ui:fallback",
+      "memory:important"
+    ],
+    "last": {
+      "reply_len": 208,
+      "trace": [
+        "conversation:84",
+        "context:loaded",
+        "classify:lookup/admin",
+        "safety:allow/ok",
+        "scope:admin",
+        "clarification:doctor_id,date_iso",
+        "response:mercury-2.5",
+        "ui:fallback",
+        "memory:important"
+      ],
+      "powered_by": "mercury-2.5",
+      "conversation_id": 84
+    }
+  }
+}
