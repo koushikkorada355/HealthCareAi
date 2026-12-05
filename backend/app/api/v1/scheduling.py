@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 from ...db.session import get_db
 from ...core.deps import get_current_user, tenant_hospital_id
 from ... import models
-from ...scheduling.engine import compute_slots
+from ...scheduling.engine import compute_slots_range
 from ...services.helpers import audit
 
 router = APIRouter(tags=["scheduling"])
@@ -15,11 +15,9 @@ def availability(doctor_id: int, days_ahead: int = 7, duration_minutes: int | No
     days_ahead = max(1, min(days_ahead, 30))
     if duration_minutes is not None and duration_minutes <= 0:
         raise HTTPException(400, "duration_minutes must be positive")
-    slots = []
     base = datetime.now(timezone.utc)
-    for i in range(days_ahead):
-        slots += compute_slots(db, doctor_id, base + timedelta(days=i), duration_minutes)
-        if len(slots) >= 40: break
+    # Bulk range scan: one preload pass instead of per-slot DB queries.
+    slots = compute_slots_range(db, doctor_id, base, days_ahead, duration_minutes, now=base, limit=40)
     return {"doctor_id": doctor_id, "slots": slots[:40], "count": len(slots[:40]), "source": "scheduling_engine"}
 
 class CalIn(BaseModel):

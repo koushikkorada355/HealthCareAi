@@ -24,13 +24,20 @@ def list_d(db: Session = Depends(get_db), u=Depends(get_current_user), hospital_
     if specialty:
         query = query.join(models.Specialty, models.Specialty.id==models.Doctor.specialty_id, isouter=True).filter(models.Specialty.name.ilike(f"%{specialty}%"))
     if q: query = query.filter(models.Doctor.name.ilike(f"%{q}%"))
+    from sqlalchemy import func as _func
+    docs = query.limit(100).all()
+    dids = [d.id for d in docs]
+    sp_ids = {d.specialty_id for d in docs if d.specialty_id}
+    h_ids = {d.hospital_id for d in docs}
+    sp_map = {s.id: s.name for s in db.query(models.Specialty).filter(models.Specialty.id.in_(sp_ids)).all()} if sp_ids else {}
+    h_map = {h.id: h for h in db.query(models.Hospital).filter(models.Hospital.id.in_(h_ids)).all()} if h_ids else {}
+    # Batched review aggregates: 1 GROUP BY instead of N queries.
+    rev_map = {r[0]: (r[1], round(float(r[2] or 0), 2)) for r in db.query(models.Review.doctor_id, _func.count(models.Review.id), _func.avg(models.Review.rating)).filter(models.Review.doctor_id.in_(dids) if dids else _func.false(), models.Review.status=="approved").group_by(models.Review.doctor_id).all()} if dids else {}
     out = []
-    from .reviews import doctor_review_stats
-    for d in query.limit(100).all():
-        sp = db.query(models.Specialty).filter(models.Specialty.id==d.specialty_id).first() if d.specialty_id else None
-        h = db.query(models.Hospital).filter(models.Hospital.id==d.hospital_id).first()
-        _rc, _ra = doctor_review_stats(db, d.id)
-        out.append({"id":d.id,"name":d.name,"hospital_id":d.hospital_id,"hospital_name":h.name if h else "","hospital_city":h.city if h else "","specialty":sp.name if sp else "","specialty_id":d.specialty_id,"department_id":d.department_id,"qualifications":d.qualifications,"experience_years":d.experience_years,"languages":d.languages,"consultation_types":d.consultation_types,"duration_minutes":d.duration_minutes,"status":d.status,"photo_url":d.photo_url,"rating":d.rating,"review_count":_rc,"avg_rating":_ra})
+    for d in docs:
+        h = h_map.get(d.hospital_id)
+        _rc, _ra = rev_map.get(d.id, (0, 0.0))
+        out.append({"id":d.id,"name":d.name,"hospital_id":d.hospital_id,"hospital_name":h.name if h else "","hospital_city":h.city if h else "","specialty":sp_map.get(d.specialty_id, ""),"specialty_id":d.specialty_id,"department_id":d.department_id,"qualifications":d.qualifications,"experience_years":d.experience_years,"languages":d.languages,"consultation_types":d.consultation_types,"duration_minutes":d.duration_minutes,"status":d.status,"photo_url":d.photo_url,"rating":d.rating,"review_count":_rc,"avg_rating":_ra})
     return out
 
 @router.post("/doctors")

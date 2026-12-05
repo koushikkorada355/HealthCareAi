@@ -1,11 +1,13 @@
 """Graph composition only — no business logic here.
 
-conversation -> context -> classify -> safety_check -+-> human_transfer -> response -> memory -> END
-                                              allow| |deny(other)      ^          |
-                                               scope| v                |          v
-                                               clarification -> tool_router ⇄ result
-                                               (missing)  (no tool)———^    |
-                                                  |________response <--------/
+conversation -> context -> classify -> safety_check -+-> human_transfer -> response -> END
+                                               allow| |deny(other)      ^          |
+                                                scope| v                |          |
+                                                clarification -> tool_router ⇄ result
+                                                (missing)  (no tool)———^    |
+                                                   |________response <--------/
+Memory runs as a background task after return (assistant.py), never on the
+visible path — same inputs, same checkpointer thread, just not awaited.
 """
 from __future__ import annotations
 
@@ -56,8 +58,9 @@ def build_graph(checkpointer=None):
     g.add_conditional_edges("result", tool_result.route_after_result,
                             {"tool_router": "tool_router", "response": "response"})
     g.add_edge("human_transfer", "response")
-    g.add_edge("response", "memory")
-    g.add_edge("memory", END)
+    # Memory is background-only (see assistant.py _schedule_memory_bg).
+    # Kept registered so direct imports still work, but not on the path.
+    g.add_edge("response", END)
     if checkpointer is not None:
         return g.compile(checkpointer=checkpointer)
     return g.compile()

@@ -89,14 +89,14 @@ async def run(state: dict) -> dict:
     from app.ai_assistant import orchestration as orch
     _names, catalog = orch.build_catalog()
     prompt = (
-        f"Intent: {intent}\nClassification: {json.dumps(cls)[:1000]}\n"
-        f"Transactional: {json.dumps(tx)[:800]}\n"
-        f"Last user: {last_user[:800]}\n"
-        f"Tools:\n{catalog}\nJSON:"
+        f"Intent: {intent}\nClassification: {json.dumps(cls)[:500]}\n"
+        f"Transactional: {json.dumps(tx)[:400]}\n"
+        f"Last user: {last_user[:400]}\n"
+        f"Tools:\n{catalog[:2500]}\nJSON:"
     )
     try:
         res = await llm_mod.generate([{"role": "user", "content": prompt}], system=CLARIFY_SYSTEM,
-                                       max_tokens=1000, tier="speed")
+                                       max_tokens=400, tier="speed")
         try:
             data = json.loads(res.content)
         except Exception:

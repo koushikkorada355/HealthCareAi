@@ -692,22 +692,36 @@ async def build_ui_llm(tool: str, data: dict, *, language: str = "",
         per_page = int(_cfg("AI_CARD_PAGE", 10))
     except (TypeError, ValueError):
         per_page = 10
+    # Keep LLM-first: trim heavy display-only blobs before the prompt so
+    # input tokens stay small without changing card content.
+    _DROP = {"photo_url", "cover_url", "operating_hours", "services",
+             "working_hours", "languages", "consultation_types", "qualifications",
+             "address", "phone", "contact_email"}
     compact: dict = {}
     for key, val in data.items():
         if isinstance(val, list):
-            compact[key] = val[:per_page]
+            slim = []
+            for item in val[:per_page]:
+                if isinstance(item, dict):
+                    slim.append({k: v for k, v in item.items() if k not in _DROP})
+                else:
+                    slim.append(item)
+            compact[key] = slim
         else:
             compact[key] = val
     prompt_data = {"tool": tool, "language": language or "auto",
                    "doctor_name": doctor_name, "data": compact}
     try:
+        import asyncio as _asyncio
         system = UI_SCHEMA_SYSTEM.replace("__PAGE__", str(per_page)) \
-            .replace("__DATA__", _j.dumps(prompt_data)[:3000])
-        res = await llm_mod.generate(
+            .replace("__DATA__", _j.dumps(prompt_data)[:2000])
+        # Bounded latency for cards: Mercury-speed with a short cap;
+        # timeout falls through to {} (caller falls back), never 503s the turn.
+        res = await _asyncio.wait_for(llm_mod.generate(
             [{"role": "user", "content": "Design the card UI. JSON only."}],
             system=system,
-            max_tokens=1200,
-            tier="speed")
+            max_tokens=800,
+            tier="speed"), timeout=12)
         text = (res.content or "").strip()
         if text.startswith("```"):
             text = text.strip("`")

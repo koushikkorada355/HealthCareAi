@@ -38,6 +38,46 @@ async def run_turn(db, *, user, conversation_id: int | None, text: str,
         out = await graph.ainvoke(state, config={"configurable": {"thread_id": f"conv-{conv.id if conv else 'new'}"}})
     except AINotAvailable:
         raise
+    # Memory off the visible path: persist summary/entities in background
+    # with a fresh session (request session closes with the response).
+    # Same inputs, same thread_id checkpointer semantics, just not awaited.
+    try:
+        import asyncio as _asyncio
+        import copy as _copy
+
+        _snap = {k: v for k, v in (out or {}).items()
+                 if k in ("conversation_id", "messages", "conversation_summary",
+                          "intent", "context_refs", "trace")}
+        _snap["_runtime_text"] = text
+        _cid = out.get("conversation_id")
+
+        async def _bg():
+            try:
+                from app.ai_assistant.nodes import memory as _mem
+                from app.db.session import SessionLocal as _SL
+                _db2 = _SL()
+                try:
+                    _st2 = dict(_snap)
+                    _st2["_runtime"] = {"db": _db2}
+                    await _mem.run(_st2)
+                finally:
+                    try:
+                        _db2.close()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        if _cid:
+            _t = _asyncio.create_task(_bg())
+            _t.add_done_callback(lambda _f: None)
+            try:
+                _tr = list(out.get("trace", [])) + ["memory:background"]
+                out["trace"] = _tr
+            except Exception:
+                pass
+    except Exception:
+        pass
     # Post-guard (generic): never return a success claim when the tool did
     # not succeed, even if the response node hallucinated one.
     try:

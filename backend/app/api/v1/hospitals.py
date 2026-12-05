@@ -56,12 +56,15 @@ def list_h(db: Session = Depends(get_db), u=Depends(get_current_user), status: s
     if status: query = query.filter(models.Hospital.status==status)
     if city: query = query.filter(models.Hospital.city.ilike(f"%{city}%"))
     if q: query = query.filter(models.Hospital.name.ilike(f"%{q}%"))
+    hospitals = query.limit(100).all()
+    hids = [h.id for h in hospitals]
+    # Batched aggregates: 2 GROUP BY queries instead of 2N per-row queries.
+    dcnt_map = dict(db.query(models.Doctor.hospital_id, _func.count(models.Doctor.id)).filter(models.Doctor.hospital_id.in_(hids) if hids else _func.false(), models.Doctor.status=="active").group_by(models.Doctor.hospital_id).all()) if hids else {}
+    rev_map = {r[0]: (r[1], round(float(r[2] or 0), 2)) for r in db.query(models.Review.hospital_id, _func.count(models.Review.id), _func.avg(models.Review.rating)).filter(models.Review.hospital_id.in_(hids) if hids else _func.false(), models.Review.status=="approved").group_by(models.Review.hospital_id).all()} if hids else {}
     out = []
-    from .reviews import hospital_review_stats
-    for h in query.limit(100).all():
-        dcnt = db.query(_func.count(models.Doctor.id)).filter(models.Doctor.hospital_id==h.id, models.Doctor.status=="active").scalar() or 0
-        _rc, _ra = hospital_review_stats(db, h.id)
-        out.append({"id":h.id,"name":h.name,"slug":h.slug,"status":h.status,"city":h.city,"address":h.address,"latitude":h.latitude,"longitude":h.longitude,"phone":h.phone,"contact_email":h.contact_email,"services":h.services,"operating_hours":h.operating_hours,"cover_url":h.cover_url,"doctor_count":dcnt,"avg_rating":_ra,"review_count":_rc,"created_at":h.created_at.isoformat() if h.created_at else None,"review_notes":h.review_notes})
+    for h in hospitals:
+        _rc, _ra = rev_map.get(h.id, (0, 0.0))
+        out.append({"id":h.id,"name":h.name,"slug":h.slug,"status":h.status,"city":h.city,"address":h.address,"latitude":h.latitude,"longitude":h.longitude,"phone":h.phone,"contact_email":h.contact_email,"services":h.services,"operating_hours":h.operating_hours,"cover_url":h.cover_url,"doctor_count":dcnt_map.get(h.id, 0),"avg_rating":_ra,"review_count":_rc,"created_at":h.created_at.isoformat() if h.created_at else None,"review_notes":h.review_notes})
     return out
 
 @router.get("/hospitals/{hid}")

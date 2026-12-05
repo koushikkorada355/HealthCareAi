@@ -90,14 +90,17 @@ async def run(state: dict) -> dict:
         if err.get("wanted") in tools or err.get("wanted", "").startswith("step_"):
             return _fail(state, {}, err)
         return _fail(state, {}, {**err, "alternatives": data.get("alternatives", [])})
-    if state.get("last_tool") and len(steps) == 1 and steps[0]["tool"] == state.get("last_tool") \
-            and not state.get("step_outputs"):
-        # Same single tool twice with no new output — answer with what we have.
-        trace = [*state.get("trace", []), f"router:repeat({steps[0]['tool']})"]
-        return {"selected_tool": "", "tool_args": {}, "plan_steps": [],
-                "missing_tool": {"wanted": steps[0]["tool"],
-                                 "reason": "already called this turn"},
-                "chain_hint": "", "trace": trace}
+    if state.get("last_tool") and len(steps) == 1 and steps[0]["tool"] == state.get("last_tool"):
+        # Same single tool twice in one turn — answer with what we have.
+        # Covers both no-output and already-succeeded cases (e.g. greeting
+        # re-planning the same search_doctors after result:ok/success).
+        _done_tools = {str((s or {}).get("tool", "")) for s in (state.get("step_outputs") or []) if isinstance(s, dict)}
+        if (not state.get("step_outputs")) or (steps[0]["tool"] in _done_tools):
+            trace = [*state.get("trace", []), f"router:repeat({steps[0]['tool']})"]
+            return {"selected_tool": "", "tool_args": {}, "plan_steps": [],
+                    "missing_tool": {"wanted": steps[0]["tool"],
+                                     "reason": "already called this turn"},
+                    "chain_hint": "", "trace": trace}
     # Approval carry-over: planner re-emitted a pending step with approval.
     if pend_appr:
         for s in steps:

@@ -500,17 +500,18 @@ async def run(state: dict) -> dict:
             if _has_list_payload(sdata):
                 ui_source, ui_tool = sdata, (s or {}).get("tool", "")
                 break
+    import asyncio as _asyncio
     _cls = state.get("classification") or {}
     _lang = str(_cls.get("language", "")) if isinstance(_cls, dict) else ""
-    ui: dict = {}
+    # Start card-LLM early so it overlaps sync hint/card building
+    # (still LLM-first, just not sequential-idle).
+    _ui_task = None
     if ui_source:
         try:
-            raw_ui = await _orch_ui.build_ui_llm(
-                ui_tool, ui_source, language=_lang, doctor_name=doctor_name)
-            ui = _orch_ui.validate_ui(raw_ui, ui_source)
+            _ui_task = _asyncio.create_task(_orch_ui.build_ui_llm(
+                ui_tool, ui_source, language=_lang, doctor_name=doctor_name))
         except Exception:
-            ui = {}
-    trace_ui = f"ui:{'llm' if ui else 'fallback'}"
+            _ui_task = None
     card = _card(card_tool, data, doctor_name)
     if not card:
         # Fall back to the last successful plan step (partial multi-step results).
@@ -540,8 +541,10 @@ async def run(state: dict) -> dict:
         "missing_tool": state.get("missing_tool", {}),
         "transfer": state.get("transfer", {}),
         "summary": (state.get("conversation_summary", "") or "")[:600],
-        "card_will_render": bool(ui or card),
-        "card_kind": (ui or {}).get("kind", "") or (card or {}).get("card", ""),
+        # UI task still in flight: assume a card renders when we have list
+        # payload or a deterministic card (corrected below after await).
+        "card_will_render": bool(ui_source or card),
+        "card_kind": (card or {}).get("card", ""),
     }
     messages = [{"role": "system", "content": ADMIN_SYSTEM}]
     if state.get("conversation_summary"):
@@ -549,13 +552,53 @@ async def run(state: dict) -> dict:
                          "content": f"Conversation summary: {state['conversation_summary'][:600]}"})
     for m in (state.get("messages", []) or [])[-3:]:
         messages.append({"role": m.get("role", "user"), "content": m.get("content", "")[:1000]})
-    t0 = time.time()
+    # Options LLM overlaps reply (needs only card+state, not reply text).
+    _opt_task = None
     try:
-        res = await llm_mod.generate(
-            messages[1:],
-            system=ADMIN_SYSTEM + "\n" + RESPONSE_SYSTEM.format(hints=json.dumps(hints)[:3500]))
+        _opt_task = _asyncio.create_task(_llm_options(state, card))
     except Exception:
+        _opt_task = None
+    t0 = time.time()
+    _opt_result = None
+    try:
+        _sys = ADMIN_SYSTEM + "\n" + RESPONSE_SYSTEM.format(hints=json.dumps(hints)[:2000])
+        if _ui_task is not None and _opt_task is not None:
+            raw_ui, res, _opt_result = await _asyncio.gather(
+                _ui_task,
+                llm_mod.generate(messages[1:], system=_sys, max_tokens=1200),
+                _opt_task,
+            )
+            try:
+                ui = _orch_ui.validate_ui(raw_ui, ui_source)
+            except Exception:
+                ui = {}
+        elif _ui_task is not None:
+            raw_ui, res = await _asyncio.gather(
+                _ui_task,
+                llm_mod.generate(messages[1:], system=_sys, max_tokens=1200),
+            )
+            try:
+                ui = _orch_ui.validate_ui(raw_ui, ui_source)
+            except Exception:
+                ui = {}
+        elif _opt_task is not None:
+            res, _opt_result = await _asyncio.gather(
+                llm_mod.generate(messages[1:], system=_sys, max_tokens=1200),
+                _opt_task,
+            )
+            ui = {}
+        else:
+            res = await llm_mod.generate(messages[1:], system=_sys, max_tokens=1200)
+            ui = {}
+    except Exception:
+        for _t in (_ui_task, _opt_task):
+            try:
+                if _t is not None and not _t.done():
+                    _t.cancel()
+            except Exception:
+                pass
         raise
+    trace_ui = f"ui:{'llm' if ui else 'fallback'}"
     reply = res.content.strip()
     tool_ok = bool((state.get("tool_result") or {}).get("ok"))
     if not tool:
@@ -616,8 +659,14 @@ async def run(state: dict) -> dict:
                      content=reply[:4000], latency_ms=int((time.time() - t0) * 1000)))
     db.commit()
     trace = [*state.get("trace", []), f"response:{res.powered_by}", trace_ui]
+    # Reuse the overlapped options call (already awaited in the gather above).
     try:
-        options = await _llm_options(state, card)
+        if "_opt_result" in dir() and _opt_result is not None:
+            options = _opt_result if isinstance(_opt_result, list) else (_options(state))
+            if not options:
+                options = _options(state)
+        else:
+            options = await _llm_options(state, card)
     except Exception:
         options = _options(state)
     payload = {}

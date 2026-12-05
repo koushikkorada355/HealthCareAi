@@ -1,0 +1,1 @@
+{"GET /availability": {"avg_ms": 509.87, "max_ms": 656.12, "min_ms": 446.03, "n": 30, "p50_ms": 503.93, "p95_ms": 598.15}, "GET /doctors": {"avg_ms": 59.74, "max_ms": 127.26, "min_ms": 40.94, "n": 30, "p50_ms": 53.65, "p95_ms": 105.54}, "GET /hospitals": {"avg_ms": 30.61, "max_ms": 63.15, "min_ms": 22.03, "n": 30, "p50_ms": 27.92, "p95_ms": 53.99}}
